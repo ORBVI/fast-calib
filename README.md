@@ -277,24 +277,9 @@ FAST-LIVO2 需要同时支持：
 
 ## 11. cam0 示例数据与复现
 
-为了让其他开发者完整复现，建议发布 cam0 的 3 个 bag，并同时发布对应的 3 张 JPG。只有 bag 没有图像，无法复现鱼眼标定板位姿估计。
+仓库已经包含 cam0 的 3 个 LiDAR rosbag 及对应的 3 张原始鱼眼 JPG，位于 `calib_data/`。克隆仓库后即可按第 7、8 节运行单场景和多场景标定，无需另外下载示例数据。
 
-示例数据总量约 55 MiB，适合通过以下方式之一发布：
-
-1. Git LFS；
-2. GitLab Release 附件；
-3. 内部对象存储或文件服务器，并在本节提供下载链接。
-
-不建议把 rosbag 作为普通 Git blob 提交，因为二进制数据会永久增加仓库历史体积，后续替换数据也无法从历史中释放空间。
-
-仓库当前通过 `.gitignore` 排除了 `calib_data/*`。使用 Git LFS 时，需要先调整忽略规则并配置：
-
-```bash
-git lfs install
-git lfs track "calib_data/*.bag"
-git add .gitattributes
-git add -f calib_data/cam0_scene*.bag calib_data/cam0_scene*.jpg
-```
+这 6 个示例文件以普通 Git 文件提交，总量约 55 MiB。`.gitignore` 仅放行当前 cam0 示例，其他本地采集数据仍保持忽略。若后续需要增加更多相机或场景数据，建议迁移到 Git LFS 或 GitLab Release，避免仓库历史持续增大。
 
 当前 cam0 示例数据校验和：
 
