@@ -1,86 +1,102 @@
-# Camera intrinsics  
-  # mid360
-  # fx: 843.501050605967
-  # fy: 845.199690011973
-  # cx: 321.017429415352
-  # cy: 239.294896816737
-  # k1: -0.465219389887045
-  # k2: 0.237050091701749
-  # p1: 0.00521922785740506
-  # p2: 0.000418186016514835
-
-  # avia
-  # fx: 1215.31801774424
-  # fy: 1214.72961288138
-  # cx: 1047.86571859677
-  # cy: 745.068353101898
-  # k1: -0.33574781188503
-  # k2: 0.10996870793601
-  # p1: 0.000157303079833973
-  # p2: 0.000544930726278493
-
-  # ouster
-  # fx: 1466.16500795563
-  # fy: 1465.32657394431
-  # cx: 1214.39964380518
-  # cy: 1010.97681425650
-  # k1: -0.0458344972140773
-  # k2: 0.0896961240772692
-  # p1: -0.000731746350601389
-  # p2: -0.000201478932371979
-
-  # multi-scene
-  fx: 2478.48702288166
-  fy: 2478.58544825456
-  cx: 1230.99707596681
-  cy: 1025.66149498072
-  k1: -0.0493178189623200
-  k2: 0.147394487986097
-  p1: -0.00127118592043482
-  p2: -0.00200379689523022
-
-# Calibration target parameters
-  marker_size: 0.20 # ArUco marker size (our test data uses 0.16m; adjust to match your marker size)
-  delta_width_qr_center: 0.55 # Half the distance between the centers of two markers in the horizontal direction 
-  delta_height_qr_center: 0.35 # Half the distance between the centers of two markers in the vertical direction
-  delta_width_circles: 0.5 # Distance between the centers of two circles in the horizontal direction
-  delta_height_circles: 0.4 # Distance between the centers of two circles in the vertical direction
-  circle_radius: 0.12 # Radius of the circle 
-
-# Distance filter
-  # x_min: 3.0 # avia and mid360: 2.0 ouster: 1.5
-  # x_max: 5.0
-  # y_min: -0.5
-  # y_max: 3.0
-  # z_min: 0.0 # avia and mid360: -0.5 ouster: -0.8
-  # z_max: 2.0
-
-# multi_scene_11
-  # x_min: 2.0
-  # x_max: 5.0
-  # y_min: -1.0
-  # y_max: 1.0
-  # z_min: 0.0
-  # z_max: 2.0
-# multi_scene_22
-  # x_min: 2.0
-  # x_max: 5.0
-  # y_min: -4.0
-  # y_max: 1.0
-  # z_min: 0.0
-  # z_max: 2.0
-# multi_scene_33
-  x_min: 2.0
-  x_max: 5.0
-  y_min: -1.0
-  y_max: 4.0
-  z_min: 0.0
-  z_max: 2.0
+# Camera intrinsics (Triple-Sphere fisheye model)
+# Param order: fx, fy, cx, cy, xi, lamda, alpha, b, c  (b=c=0 means no skew)
+#
+# ORBVI mjpeg topic mapping:
+#   /rk_cam/3/mjpeg -> cam0
+#   /rk_cam/2/mjpeg -> cam1
+#   /rk_cam/4/mjpeg -> cam2
+#   /rk_cam/5/mjpeg -> cam3
 
 # Input
-  lidar_topic: "/livox/lidar" # /ouster/points /livox/lidar
-  bag_path: "$(find fast_calib)/calib_data/avia_multi_scene/33.bag"
-  image_path: "$(find fast_calib)/calib_data/avia_multi_scene/33.jpg"
+lidar_topic: "/livox/lidar" # /ouster/points /livox/lidar
+bag_path: "$(find fast_calib)/calib_data/cam3_scene3.bag"
+image_path: "$(find fast_calib)/calib_data/cam3_scene3.jpg"
 
 # Output
-  output_path: "$(find fast_calib)/output"
+output_path: "$(find fast_calib)/output"
+
+# auto: infer cam0/cam1/cam2/cam3 from bag_path or image_path, e.g. cam1_scene1.bag.
+# You can also force one camera by setting this to cam0/cam1/cam2/cam3.
+camera_name: "auto"
+
+# Calibration target parameters
+marker_size: 0.20 # ArUco marker size
+delta_width_qr_center: 0.55 # Half the distance between marker centers in the horizontal direction
+delta_height_qr_center: 0.35 # Half the distance between marker centers in the vertical direction
+delta_width_circles: 0.5 # Distance between circle centers in the horizontal direction
+delta_height_circles: 0.4 # Distance between circle centers in the vertical direction
+circle_radius: 0.12 # Circle radius
+min_detected_markers: 3
+
+cameras:
+  cam0:
+    topic: "/rk_cam/3/mjpeg"
+    fx: 617.38977302476292
+    fy: 622.04838389900192
+    cx: 644.02209060597841
+    cy: 552.24488765399883
+    xi: -0.20389208692403207
+    lamda: -0.065891008932412801
+    alpha: 0.59248909223834112
+    b: 0.0
+    c: 0.0
+    x_min: 0.4
+    x_max: 1.5
+    y_min: -0.2
+    y_max: 1.5
+    z_min: -0.2
+    z_max: 1.2
+
+  cam1:
+    topic: "/rk_cam/2/mjpeg"
+    fx: 616.27704619825113
+    fy: 620.72672606145977
+    cx: 671.83645308739642
+    cy: 537.26102118079757
+    xi: -0.20275292068602596
+    lamda: -0.066106707013346006
+    alpha: 0.59132092805590764
+    b: 0.0
+    c: 0.0
+    x_min: 0.2
+    x_max: 1.5
+    y_min: -1.4
+    y_max: 0.2
+    z_min: -0.3
+    z_max: 1.1
+
+  cam2:
+    topic: "/rk_cam/4/mjpeg"
+    fx: 619.21466070374299
+    fy: 623.93544041568714
+    cx: 681.14447353114247
+    cy: 529.16739991092311
+    xi: -0.20083720420586834
+    lamda: -0.064204330004178897
+    alpha: 0.59208324052218919
+    b: 0.0
+    c: 0.0
+    x_min: -1.571
+    x_max: -0.253
+    y_min: -1.479
+    y_max: 0.034
+    z_min: -0.212
+    z_max: 1.113
+
+  cam3:
+    topic: "/rk_cam/5/mjpeg"
+    fx: 612.37568035081733
+    fy: 616.87921548429438
+    cx: 650.85611827015282
+    cy: 506.71509557596914
+    xi: -0.20401891759963942
+    lamda: -0.065501074588469974
+    alpha: 0.59080375284054509
+    b: 0.0
+    c: 0.0
+    x_min: -1.495
+    x_max: 0.150
+    y_min: -0.366
+    y_max: 1.266
+    z_min: -0.181
+    z_max: 1.160

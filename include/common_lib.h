@@ -24,10 +24,24 @@ which is included as part of this source code package.
 #include <pcl/sample_consensus/model_types.h>
 #include <pcl/segmentation/extract_clusters.h>
 #include <pcl/registration/transformation_estimation_svd.h>
+#include <algorithm>
+#include <cassert>
+#include <chrono>
 #include <cmath>
+#include <cerrno>
+#include <ctime>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <string>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <vector>
 #include <opencv2/opencv.hpp>
+#include <ros/ros.h>
 #include <tf/tf.h>
 #include "color.h"
+#include "TS.h"
 
 using namespace std;
 using namespace cv;
@@ -57,7 +71,8 @@ POINT_CLOUD_REGISTER_POINT_STRUCT(Common::Point,
 // 参数结构体
 struct Params {
   double x_min, x_max, y_min, y_max, z_min, z_max;
-  double fx, fy, cx, cy, k1, k2, p1, p2;
+  double fx, fy, cx, cy;
+  double xi, lamda, alpha, b, c;  // Triple-Sphere fisheye intrinsics
   double marker_size, delta_width_qr_center, delta_height_qr_center;
   double delta_width_circles, delta_height_circles, circle_radius;
   int min_detected_markers;
@@ -65,19 +80,54 @@ struct Params {
   string bag_path;
   string lidar_topic;
   string output_path;
+  string camera_name;
 };
 
+inline std::string pathStem(const std::string& path)
+{
+  size_t slash = path.find_last_of("/\\");
+  size_t start = (slash == std::string::npos) ? 0 : slash + 1;
+  size_t dot = path.find_last_of('.');
+  if (dot == std::string::npos || dot < start) dot = path.size();
+  return path.substr(start, dot - start);
+}
+
+inline std::string inferCameraName(const std::string& configured,
+                                   const std::string& bag_path,
+                                   const std::string& image_path)
+{
+  if (!configured.empty() && configured != "auto") return configured;
+
+  const std::string haystack = pathStem(bag_path) + " " + pathStem(image_path);
+  for (int i = 0; i < 4; ++i)
+  {
+    std::string cam = "cam" + std::to_string(i);
+    if (haystack.find(cam) != std::string::npos) return cam;
+  }
+  return "";
+}
+
 // 读取参数
-Params loadParameters(ros::NodeHandle &nh) {
+inline Params loadParameters(ros::NodeHandle &nh) {
   Params params;
+  nh.param("image_path", params.image_path, string("/home/chunran/calib_ws/src/fast_calib/data/image.png"));
+  nh.param("bag_path", params.bag_path, string("/home/chunran/calib_ws/src/fast_calib/data/input.bag"));
+  nh.param("lidar_topic", params.lidar_topic, string("/livox/lidar"));
+  nh.param("output_path", params.output_path, string("/home/chunran/calib_ws/src/fast_calib/output"));
+
+  string configured_camera;
+  nh.param("camera_name", configured_camera, string("auto"));
+  params.camera_name = inferCameraName(configured_camera, params.bag_path, params.image_path);
+
   nh.param("fx", params.fx, 1215.31801774424);
   nh.param("fy", params.fy, 1214.72961288138);
   nh.param("cx", params.cx, 1047.86571859677);
   nh.param("cy", params.cy, 745.068353101898);
-  nh.param("k1", params.k1, -0.33574781188503);
-  nh.param("k2", params.k2, 0.10996870793601);
-  nh.param("p1", params.p1, 0.000157303079833973);
-  nh.param("p2", params.p2, 0.000544930726278493);
+  nh.param("xi", params.xi, -0.2028);
+  nh.param("lamda", params.lamda, -0.0643);
+  nh.param("alpha", params.alpha, 0.5928);
+  nh.param("b", params.b, 0.0);
+  nh.param("c", params.c, 0.0);
   nh.param("marker_size", params.marker_size, 0.2);
   nh.param("delta_width_qr_center", params.delta_width_qr_center, 0.55);
   nh.param("delta_height_qr_center", params.delta_height_qr_center, 0.35);
@@ -85,21 +135,86 @@ Params loadParameters(ros::NodeHandle &nh) {
   nh.param("delta_height_circles", params.delta_height_circles, 0.4);
   nh.param("min_detected_markers", params.min_detected_markers, 3);
   nh.param("circle_radius", params.circle_radius, 0.12);
-  nh.param("image_path", params.image_path, string("/home/chunran/calib_ws/src/fast_calib/data/image.png"));
-  nh.param("bag_path", params.bag_path, string("/home/chunran/calib_ws/src/fast_calib/data/input.bag"));
-  nh.param("lidar_topic", params.lidar_topic, string("/livox/lidar"));
-  nh.param("output_path", params.output_path, string("/home/chunran/calib_ws/src/fast_calib/output"));
   nh.param("x_min", params.x_min, 1.5);
   nh.param("x_max", params.x_max, 3.0);
   nh.param("y_min", params.y_min, -1.5);
   nh.param("y_max", params.y_max, 2.0);
   nh.param("z_min", params.z_min, -0.5);
   nh.param("z_max", params.z_max, 2.0);
+
+  if (!params.camera_name.empty())
+  {
+    std::string prefix = "cameras/" + params.camera_name + "/";
+    nh.param(prefix + "fx", params.fx, params.fx);
+    nh.param(prefix + "fy", params.fy, params.fy);
+    nh.param(prefix + "cx", params.cx, params.cx);
+    nh.param(prefix + "cy", params.cy, params.cy);
+    nh.param(prefix + "xi", params.xi, params.xi);
+    nh.param(prefix + "lamda", params.lamda, params.lamda);
+    nh.param(prefix + "alpha", params.alpha, params.alpha);
+    nh.param(prefix + "b", params.b, params.b);
+    nh.param(prefix + "c", params.c, params.c);
+    nh.param(prefix + "x_min", params.x_min, params.x_min);
+    nh.param(prefix + "x_max", params.x_max, params.x_max);
+    nh.param(prefix + "y_min", params.y_min, params.y_min);
+    nh.param(prefix + "y_max", params.y_max, params.y_max);
+    nh.param(prefix + "z_min", params.z_min, params.z_min);
+    nh.param(prefix + "z_max", params.z_max, params.z_max);
+    std::cout << BOLDGREEN << "[Params] Selected " << params.camera_name
+              << " from bag/image path." << RESET << std::endl;
+  }
+  else
+  {
+    std::cout << BOLDYELLOW << "[Params] camera_name is auto, but no cam0..cam3 token "
+              << "was found in bag_path/image_path. Using top-level parameters."
+              << RESET << std::endl;
+  }
   return params;
 }
 
-double computeRMSE(const pcl::PointCloud<pcl::PointXYZ>::Ptr& cloud1, 
-                   const pcl::PointCloud<pcl::PointXYZ>::Ptr& cloud2) 
+inline bool makeDirectoryIfNeeded(const std::string& path)
+{
+  if (path.empty()) return false;
+  if (mkdir(path.c_str(), 0755) == 0) return true;
+  return errno == EEXIST;
+}
+
+inline bool makeDirectoryRecursive(std::string path)
+{
+  if (path.empty()) return false;
+  while (path.size() > 1 && path.back() == '/') path.pop_back();
+
+  size_t pos = (path[0] == '/') ? 1 : 0;
+  while ((pos = path.find('/', pos)) != std::string::npos)
+  {
+    std::string parent = path.substr(0, pos);
+    if (!parent.empty() && !makeDirectoryIfNeeded(parent)) return false;
+    ++pos;
+  }
+  return makeDirectoryIfNeeded(path);
+}
+
+inline std::string singleSceneOutputDir(const Params& params)
+{
+  std::string base = params.output_path;
+  if (base.empty()) base = ".";
+  if (base.back() != '/') base += '/';
+
+  std::string scene_name = pathStem(params.bag_path);
+  if (scene_name.empty()) scene_name = pathStem(params.image_path);
+  if (scene_name.empty()) scene_name = "scene";
+
+  std::string dir = base + scene_name + "/";
+  if (!makeDirectoryRecursive(dir))
+  {
+    std::cerr << BOLDRED << "[Output] Failed to create output directory: "
+              << dir << RESET << std::endl;
+  }
+  return dir;
+}
+
+double computeRMSE(const pcl::PointCloud<pcl::PointXYZ>::Ptr& cloud1,
+	                   const pcl::PointCloud<pcl::PointXYZ>::Ptr& cloud2)
 {
     if (cloud1->size() != cloud2->size()) 
     {
@@ -132,6 +247,65 @@ void alignPointCloud(const pcl::PointCloud<pcl::PointXYZ>::Ptr &input_cloud,
     Eigen::Vector4f transformed_pt = transformation * pt_homogeneous;
     output_cloud->push_back(pcl::PointXYZ(transformed_pt(0), transformed_pt(1), transformed_pt(2)));
   }
+}
+
+bool chooseBestLidarCenterOrder(
+    const pcl::PointCloud<pcl::PointXYZ>::Ptr& lidar_centers,
+    const pcl::PointCloud<pcl::PointXYZ>::Ptr& qr_centers,
+    pcl::PointCloud<pcl::PointXYZ>::Ptr& ordered_lidar_centers,
+    Eigen::Matrix4f& best_transformation)
+{
+  if (lidar_centers->size() != 4 || qr_centers->size() != 4)
+  {
+    std::cerr << BOLDRED << "[chooseBestLidarCenterOrder] Expected 4 lidar and 4 QR centers." << RESET << std::endl;
+    return false;
+  }
+
+  std::vector<int> order{0, 1, 2, 3};
+  std::vector<int> best_order = order;
+  double best_score = std::numeric_limits<double>::infinity();
+  double best_rmse = std::numeric_limits<double>::infinity();
+  double best_t_norm = std::numeric_limits<double>::infinity();
+
+  pcl::registration::TransformationEstimationSVD<pcl::PointXYZ, pcl::PointXYZ> svd;
+  do
+  {
+    pcl::PointCloud<pcl::PointXYZ>::Ptr candidate(new pcl::PointCloud<pcl::PointXYZ>);
+    candidate->reserve(4);
+    for (int idx : order) candidate->push_back(lidar_centers->points[idx]);
+
+    Eigen::Matrix4f transformation;
+    svd.estimateRigidTransformation(*candidate, *qr_centers, transformation);
+    if (!transformation.allFinite()) continue;
+
+    pcl::PointCloud<pcl::PointXYZ>::Ptr aligned(new pcl::PointCloud<pcl::PointXYZ>);
+    alignPointCloud(candidate, aligned, transformation);
+    double rmse = computeRMSE(qr_centers, aligned);
+    if (rmse < 0 || !std::isfinite(rmse)) continue;
+
+    double t_norm = transformation.block<3, 1>(0, 3).norm();
+    // The board is symmetric enough that a wrong corner order can still give a
+    // tiny RMSE. Prefer the physically plausible small camera-LiDAR baseline.
+    double score = rmse + 0.02 * t_norm;
+    if (score < best_score)
+    {
+      best_score = score;
+      best_rmse = rmse;
+      best_t_norm = t_norm;
+      best_order = order;
+      best_transformation = transformation;
+      *ordered_lidar_centers = *candidate;
+    }
+  } while (std::next_permutation(order.begin(), order.end()));
+
+  if (!std::isfinite(best_score)) return false;
+
+  std::cout << BOLDGREEN << "[Order] Selected LiDAR center order: ["
+            << best_order[0] << ", " << best_order[1] << ", "
+            << best_order[2] << ", " << best_order[3] << "]"
+            << ", RMSE=" << std::fixed << std::setprecision(4) << best_rmse
+            << " m, |t|=" << best_t_norm << " m" << RESET << std::endl;
+  return true;
 }
 
 void comb(int N, int K, std::vector<std::vector<int>> &groups) {
@@ -168,48 +342,39 @@ void comb(int N, int K, std::vector<std::vector<int>> &groups) {
 
 void projectPointCloudToImage(const pcl::PointCloud<Common::Point>::Ptr& cloud,
   const Eigen::Matrix4f& transformation,
-  const cv::Mat& cameraMatrix,
-  const cv::Mat& distCoeffs,
+  const TripleSphereCamera& cam,
   const cv::Mat& image,
-  pcl::PointCloud<pcl::PointXYZRGB>::Ptr& colored_cloud) 
+  pcl::PointCloud<pcl::PointXYZRGB>::Ptr& colored_cloud)
 {
   colored_cloud->clear();
   colored_cloud->reserve(cloud->size());
 
-  // Undistort the entire image (preprocess outside if possible)
-  cv::Mat undistortedImage;
-  cv::undistort(image, undistortedImage, cameraMatrix, distCoeffs);
+  // The TS model projects directly onto the raw fisheye image; no whole-image
+  // undistortion (that would lose the wide FoV we calibrated for).
+  // Gate points beyond the lens FoV to avoid spurious back-projections.
+  const double cos_max = std::cos(100.0 * M_PI / 180.0);
 
-  // Precompute rotation and translation vectors (zero for this case)
-  cv::Mat rvec = cv::Mat::zeros(3, 1, CV_32F);
-  cv::Mat tvec = cv::Mat::zeros(3, 1, CV_32F);
-  cv::Mat zeroDistCoeffs = cv::Mat::zeros(5, 1, CV_32F);
-
-  // Preallocate memory for projection
-  std::vector<cv::Point3f> objectPoints(1);
-  std::vector<cv::Point2f> imagePoints(1);
-
-  for (const auto& point : *cloud) 
+  for (const auto& point : *cloud)
   {
-    // Transform the point
+    // Transform the LiDAR point into the camera frame.
     Eigen::Vector4f homogeneous_point(point.x, point.y, point.z, 1.0f);
     Eigen::Vector4f transformed_point = transformation * homogeneous_point;
 
-    // Skip points behind the camera
-    if (transformed_point(2) < 0) continue;
+    const double X = transformed_point(0), Y = transformed_point(1), Z = transformed_point(2);
+    const double norm = std::sqrt(X * X + Y * Y + Z * Z);
+    if (norm < 1e-9 || Z / norm < cos_max) continue;  // outside the lens FoV
 
-    // Project the point to the image plane
-    objectPoints[0] = cv::Point3f(transformed_point(0), transformed_point(1), transformed_point(2));
-    cv::projectPoints(objectPoints, rvec, tvec, cameraMatrix, zeroDistCoeffs, imagePoints);
-
-    int u = static_cast<int>(imagePoints[0].x);
-    int v = static_cast<int>(imagePoints[0].y);
+    // Project the point to the image plane (TS fisheye model).
+    cv::Mat Pc = (cv::Mat_<double>(3, 1) << X, Y, Z);
+    cv::Point2d uv = cam.project(Pc);
+    int u = static_cast<int>(std::lround(uv.x));
+    int v = static_cast<int>(std::lround(uv.y));
 
     // Check if the point is within the image bounds
-    if (u >= 0 && u < undistortedImage.cols && v >= 0 && v < undistortedImage.rows) 
+    if (u >= 0 && u < image.cols && v >= 0 && v < image.rows)
     {
-      // Get the color from the undistorted image
-      cv::Vec3b color = undistortedImage.at<cv::Vec3b>(v, u);
+      // Get the color from the raw image
+      cv::Vec3b color = image.at<cv::Vec3b>(v, u);
 
       // Create a colored point and add it to the cloud
       pcl::PointXYZRGB colored_point;
@@ -233,8 +398,7 @@ void saveTargetHoleCenters(const pcl::PointCloud<pcl::PointXYZ>::Ptr& lidar_cent
       return;
     }
     
-    std::string saveDir = params.output_path;
-    if (saveDir.back() != '/') saveDir += '/';
+    std::string saveDir = singleSceneOutputDir(params);
     std::ofstream saveFile(saveDir + "circle_center_record.txt", std::ios::app);
 
     if (!saveFile.is_open()) {
@@ -269,14 +433,13 @@ void saveCalibrationResults(const Params& params, const Eigen::Matrix4f& transfo
     std::cerr << BOLDRED << "[saveCalibrationResults] Colored point cloud is empty!" << RESET << std::endl;
     return;
   }
-  std::string outputDir = params.output_path;
-  if (outputDir.back() != '/') outputDir += '/';
+  std::string outputDir = singleSceneOutputDir(params);
 
   std::ofstream outFile(outputDir + "single_calib_result.txt");
   if (outFile.is_open()) 
   {
     outFile << "# FAST-LIVO2 calibration format\n";
-    outFile << "cam_model: Pinhole\n";
+    outFile << "cam_model: TripleSphere\n";
     outFile << "cam_width: " << img_input.cols << "\n";
     outFile << "cam_height: " << img_input.rows << "\n";
     outFile << "scale: 1.0\n";
@@ -284,10 +447,11 @@ void saveCalibrationResults(const Params& params, const Eigen::Matrix4f& transfo
     outFile << "cam_fy: " << params.fy << "\n";
     outFile << "cam_cx: " << params.cx << "\n";
     outFile << "cam_cy: " << params.cy << "\n";
-    outFile << "cam_d0: " << params.k1 << "\n";
-    outFile << "cam_d1: " << params.k2 << "\n";
-    outFile << "cam_d2: " << params.p1 << "\n";
-    outFile << "cam_d3: " << params.p2 << "\n";
+    outFile << "cam_xi: " << params.xi << "\n";
+    outFile << "cam_lamda: " << params.lamda << "\n";
+    outFile << "cam_alpha: " << params.alpha << "\n";
+    outFile << "cam_b: " << params.b << "\n";
+    outFile << "cam_c: " << params.c << "\n";
 
     outFile << "\nRcl: [" << std::fixed << std::setprecision(6);
     outFile << std::setw(10) << transformation(0, 0) << ", " << std::setw(10) << transformation(0, 1) << ", " << std::setw(10) << transformation(0, 2) << ",\n";

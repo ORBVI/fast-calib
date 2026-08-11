@@ -13,9 +13,54 @@ which is included as part of this source code package.
 #include <message_filters/time_synchronizer.h>
 #include <ros/ros.h>
 #include <opencv2/aruco.hpp>
+#include <ceres/ceres.h>
+#include <ceres/rotation.h>
 #include "common_lib.h"
 
-class QRDetect 
+// Ceres cost: TS pixel reprojection error of one board corner under a 6-DoF pose
+// (rt[0..2] angle-axis, rt[3..5] translation). Intrinsics are fixed constants.
+struct TSBoardPoseCost
+{
+  TSBoardPoseCost(const cv::Point2d &obs, const cv::Point3d &Pw,
+                  double fx, double fy, double cx, double cy,
+                  double xi, double lamda, double alpha, double b, double c)
+      : obs_(obs), Pw_(Pw), fx_(fx), fy_(fy), cx_(cx), cy_(cy),
+        xi_(xi), lamda_(lamda), alpha_(alpha), b_(b), c_(c) {}
+
+  template <typename T>
+  bool operator()(const T *const rt, T *residuals) const
+  {
+    T p[3] = {T(Pw_.x), T(Pw_.y), T(Pw_.z)};
+    T P[3];
+    ceres::AngleAxisRotatePoint(rt, p, P);
+    P[0] += rt[3]; P[1] += rt[4]; P[2] += rt[5];
+
+    T d1 = ceres::sqrt(P[0] * P[0] + P[1] * P[1] + P[2] * P[2]);
+    T t2 = P[2] + T(xi_) * d1;
+    T d2 = ceres::sqrt(P[0] * P[0] + P[1] * P[1] + t2 * t2);
+    T t3 = P[2] + T(xi_) * d1 + T(lamda_) * d2;
+    T d3 = ceres::sqrt(P[0] * P[0] + P[1] * P[1] + t3 * t3);
+    T ksai = P[2] + T(xi_) * d1 + T(lamda_) * d2 + T(alpha_ / (1.0 - alpha_)) * d3;
+
+    residuals[0] = (T(fx_) * P[0] / ksai + T(b_) * P[1] / ksai + T(cx_)) - T(obs_.x);
+    residuals[1] = (T(c_) * P[0] / ksai + T(fy_) * P[1] / ksai + T(cy_)) - T(obs_.y);
+    return true;
+  }
+
+  static ceres::CostFunction *Create(const cv::Point2d &obs, const cv::Point3d &Pw,
+      double fx, double fy, double cx, double cy,
+      double xi, double lamda, double alpha, double b, double c)
+  {
+    return new ceres::AutoDiffCostFunction<TSBoardPoseCost, 2, 6>(
+        new TSBoardPoseCost(obs, Pw, fx, fy, cx, cy, xi, lamda, alpha, b, c));
+  }
+
+  cv::Point2d obs_;
+  cv::Point3d Pw_;
+  double fx_, fy_, cx_, cy_, xi_, lamda_, alpha_, b_, c_;
+};
+
+class QRDetect
 {
   private:
     double marker_size_, delta_width_qr_center_, delta_height_qr_center_;
@@ -26,8 +71,7 @@ class QRDetect
   public:
     ros::Publisher qr_pub_;
     cv::Mat imageCopy_;
-    cv::Mat cameraMatrix_;
-    cv::Mat distCoeffs_;
+    TripleSphereCamera ts_;
 
     QRDetect(ros::NodeHandle &nh, Params& params) 
     {
@@ -38,13 +82,9 @@ class QRDetect
       delta_height_circles_ = params.delta_height_circles;
       min_detected_markers_ = params.min_detected_markers;
       
-      // Initialize camera matrix
-      cameraMatrix_ = (cv::Mat_<float>(3, 3) << params.fx, 0, params.cx,
-                                                0, params.fy, params.cy,
-                                                0,         0,        1);
-                                                
-      // Initialize distortion coefficients
-      distCoeffs_ = (cv::Mat_<float>(1, 5) << params.k1, params.k2, params.p1, params.p2, 0);
+      // Initialize Triple-Sphere fisheye camera model
+      ts_ = TripleSphereCamera(params.fx, params.fy, params.cx, params.cy,
+                               params.xi, params.lamda, params.alpha, params.b, params.c);
 
       // Initialize QR dictionary
       dictionary_ = cv::aruco::getPredefinedDictionary(cv::aruco::DICT_6X6_250);
@@ -52,15 +92,12 @@ class QRDetect
       qr_pub_ = nh.advertise<sensor_msgs::PointCloud2>("qr_cloud", 1);
     }
 
-    Point2f projectPointDist(cv::Point3f pt_cv, const Mat intrinsics, const Mat distCoeffs) 
+    cv::Point2f projectPointDist(cv::Point3f pt_cv)
     {
-      // Project a 3D point taking into account distortion
-      vector<Point3f> input{pt_cv};
-      vector<Point2f> projectedPoints;
-      projectedPoints.resize(1);  // TODO: Do it batched? (cv::circle is not batched anyway)
-      projectPoints(input, Mat::zeros(3, 1, CV_64FC1), Mat::zeros(3, 1, CV_64FC1),
-      intrinsics, distCoeffs, projectedPoints);
-      return projectedPoints[0];
+      // Project a 3D point (camera frame) to pixel using the TS fisheye model
+      cv::Mat P = (cv::Mat_<double>(3, 1) << pt_cv.x, pt_cv.y, pt_cv.z);
+      cv::Point2d uv = ts_.project(P);
+      return cv::Point2f((float)uv.x, (float)uv.y);
     }
 
     void comb(int N, int K, std::vector<std::vector<int>> &groups) {
@@ -145,8 +182,6 @@ class QRDetect
       }
 
       std::vector<int> boardIds{1, 2, 4, 3};  // IDs order as explained above
-      cv::Ptr<cv::aruco::Board> board =
-          cv::aruco::Board::create(boardCorners, dictionary_, boardIds);
 
       cv::Ptr<cv::aruco::DetectorParameters> parameters =
           cv::aruco::DetectorParameters::create();
@@ -167,76 +202,101 @@ class QRDetect
       // Draw detections if at least one marker detected
       if (ids.size() > 0) cv::aruco::drawDetectedMarkers(imageCopy_, corners, ids);
 
-      cv::Vec3d rvec(0, 0, 0), tvec(0, 0, 0);  // Vectors to store initial guess
-      
-      // cout << "min_detected_markers_: " << min_detected_markers_ << std::endl;
-
       // ids.size(): 4
-      // Compute initial guess as average of individual markers poses
-      if (ids.size() >= min_detected_markers_ && ids.size() <= TARGET_NUM_CIRCLES) 
+      if (ids.size() >= min_detected_markers_ && ids.size() <= TARGET_NUM_CIRCLES)
       {
-        // Estimate 3D position of the markers
-        vector<Vec3d> rvecs, tvecs;
-        Vec3f rvec_sin, rvec_cos;
-        cv::aruco::estimatePoseSingleMarkers(corners, marker_size_, cameraMatrix_,
-                                            distCoeffs_, rvecs, tvecs);
-
-        // Draw markers' axis and centers in color image (Debug purposes)
-        for (int i = 0; i < ids.size(); i++) {
-          double x = tvecs[i][0];
-          double y = tvecs[i][1];
-          double z = tvecs[i][2];
-
-          cv::aruco::drawAxis(imageCopy_, cameraMatrix_, distCoeffs_, rvecs[i],
-                              tvecs[i], 0.1);
-
-          // Accumulate pose for initial guess
-          tvec[0] += tvecs[i][0];
-          tvec[1] += tvecs[i][1];
-          tvec[2] += tvecs[i][2];
-          rvec_sin[0] += sin(rvecs[i][0]);
-          rvec_sin[1] += sin(rvecs[i][1]);
-          rvec_sin[2] += sin(rvecs[i][2]);
-          rvec_cos[0] += cos(rvecs[i][0]);
-          rvec_cos[1] += cos(rvecs[i][1]);
-          rvec_cos[2] += cos(rvecs[i][2]);
-        }
-
-        // Compute average pose. Rotation computed as atan2(sin/cos)
-        tvec = tvec / int(ids.size());
-        rvec_sin = rvec_sin / int(ids.size());  // Average sin
-        rvec_cos = rvec_cos / int(ids.size());  // Average cos
-        rvec[0] = atan2(rvec_sin[0], rvec_cos[0]);
-        rvec[1] = atan2(rvec_sin[1], rvec_cos[1]);
-        rvec[2] = atan2(rvec_sin[2], rvec_cos[2]);
-
-        // cout << "single: " <<  tvec[0] << ", "<< tvec[1] << ", " << tvec[2] << std::endl;
-
-        // pcl::PointCloud<pcl::PointXYZ>::Ptr centers_cloud(new pcl::PointCloud<pcl::PointXYZ>);
         pcl::PointCloud<pcl::PointXYZ>::Ptr candidates_cloud(new pcl::PointCloud<pcl::PointXYZ>);
 
-    // Estimate 3D position of the board using detected markers
-    #if (CV_MAJOR_VERSION == 3 && CV_MINOR_VERSION <= 2) || CV_MAJOR_VERSION < 3
-        int valid = cv::aruco::estimatePoseBoard(corners, ids, board, cameraMatrix_,
-                                                distCoeffs_, rvec, tvec);
-    #else
-        int valid = cv::aruco::estimatePoseBoard(corners, ids, board, cameraMatrix_,
-                                                distCoeffs_, rvec, tvec, true);
-    #endif
+        // --- Estimate board pose under the TS fisheye model ---
+        // Gather 3D-2D correspondences: board corner (target frame) -> detected pixel.
+        std::vector<cv::Point3d> obj_pts;
+        std::vector<cv::Point2d> img_px;
+        for (size_t m = 0; m < ids.size(); ++m)
+        {
+          int idx = -1;
+          for (int bi = 0; bi < 4; ++bi)
+            if (boardIds[bi] == ids[m]) idx = bi;
+          if (idx < 0) continue;
+          for (int cc = 0; cc < 4; ++cc)
+          {
+            obj_pts.emplace_back(boardCorners[idx][cc].x, boardCorners[idx][cc].y, boardCorners[idx][cc].z);
+            img_px.emplace_back(corners[m][cc].x, corners[m][cc].y);
+          }
+        }
+        if (obj_pts.size() < 4)
+        {
+          ROS_WARN("[Mono] Not enough marker correspondences for TS pose. Skipping frame...");
+          return;
+        }
 
+        // Recenter the bearing so the target faces forward before normalizing,
+        // keeping large incidence angles on the wide-FoV fisheye well-conditioned.
+        cv::Point3d pc = ts_.get_unit_sphere_coordinate(img_px[img_px.size() / 2]);
+        double a_yaw = std::atan2(pc.x, pc.z);
+        double a_pit = std::asin(std::max(-1.0, std::min(1.0, pc.y)));
+        cv::Mat R1 = (cv::Mat_<double>(3, 3) << cos(a_yaw), 0, -sin(a_yaw),
+                                                0,          1,  0,
+                                                sin(a_yaw), 0,  cos(a_yaw));
+        cv::Mat R2 = (cv::Mat_<double>(3, 3) << 1, 0,          0,
+                                                0, cos(a_pit), -sin(a_pit),
+                                                0, sin(a_pit),  cos(a_pit));
+        cv::Mat transform = R2 * R1;
 
-        // cout << "board: " <<  tvec[0] << ", "<< tvec[1] << ", " << tvec[2] << std::endl;
+        std::vector<cv::Point2d> norm_px;
+        norm_px.reserve(img_px.size());
+        for (const auto &px : img_px)
+        {
+          cv::Point3d p = ts_.get_unit_sphere_coordinate(px, transform);
+          norm_px.emplace_back(p.x / p.z, p.y / p.z);
+        }
 
-        cv::aruco::drawAxis(imageCopy_, cameraMatrix_, distCoeffs_, rvec, tvec, 0.2);
+        // Solve pose on the recentered normalized rays (identity intrinsics, no distortion).
+        cv::Mat rvec_pnp, tvec_pnp, R_pnp;
+        cv::solvePnP(obj_pts, norm_px, cv::Mat::eye(3, 3, CV_64F), cv::Mat(),
+                     rvec_pnp, tvec_pnp, false, cv::SOLVEPNP_ITERATIVE);
+        cv::Rodrigues(rvec_pnp, R_pnp);
+
+        // Undo the recenter rotation to bring the pose back to the true camera frame.
+        R_pnp = transform.t() * R_pnp;
+        tvec_pnp = transform.t() * tvec_pnp;
+
+        // Refine the pose by minimizing the true TS pixel reprojection error
+        // (intrinsics fixed; only the 6-DoF board pose is optimized). solvePnP
+        // above minimized error on the normalized plane, which is non-linearly
+        // mismatched to pixel error on a wide-FoV fisheye.
+        {
+          cv::Mat rvec_ref;
+          cv::Rodrigues(R_pnp, rvec_ref);
+          double rt[6] = {rvec_ref.at<double>(0), rvec_ref.at<double>(1), rvec_ref.at<double>(2),
+                          tvec_pnp.at<double>(0), tvec_pnp.at<double>(1), tvec_pnp.at<double>(2)};
+          ceres::Problem problem;
+          for (size_t i = 0; i < obj_pts.size(); ++i)
+          {
+            problem.AddResidualBlock(
+                TSBoardPoseCost::Create(img_px[i], obj_pts[i],
+                                        ts_.fx(), ts_.fy(), ts_.cx(), ts_.cy(),
+                                        ts_.xi(), ts_.lamda(), ts_.alpha(), ts_.b(), ts_.c()),
+                new ceres::CauchyLoss(1.0), rt);
+          }
+          ceres::Solver::Options options;
+          options.linear_solver_type = ceres::DENSE_QR;
+          options.max_num_iterations = 100;
+          options.minimizer_progress_to_stdout = false;
+          ceres::Solver::Summary summary;
+          ceres::Solve(options, &problem, &summary);
+
+          cv::Mat rvec_out = (cv::Mat_<double>(3, 1) << rt[0], rt[1], rt[2]);
+          cv::Rodrigues(rvec_out, R_pnp);
+          tvec_pnp = (cv::Mat_<double>(3, 1) << rt[3], rt[4], rt[5]);
+        }
 
         // Build transformation matrix to calibration target axis
-        cv::Mat R(3, 3, cv::DataType<float>::type);
-        cv::Rodrigues(rvec, R);
-
+        cv::Mat R;
+        R_pnp.convertTo(R, CV_32F);
         cv::Mat t = cv::Mat::zeros(3, 1, CV_32F);
-        t.at<float>(0) = tvec[0];
-        t.at<float>(1) = tvec[1];
-        t.at<float>(2) = tvec[2];
+        t.at<float>(0) = (float)tvec_pnp.at<double>(0);
+        t.at<float>(1) = (float)tvec_pnp.at<double>(1);
+        t.at<float>(2) = (float)tvec_pnp.at<double>(2);
 
         cv::Mat board_transform = cv::Mat::eye(3, 4, CV_32F);
         R.copyTo(board_transform.rowRange(0, 3).colRange(0, 3));
@@ -259,7 +319,7 @@ class QRDetect
 
           // Draw center (DEBUG)
           cv::Point2f uv;
-          uv = projectPointDist(center3d, cameraMatrix_, distCoeffs_);
+          uv = projectPointDist(center3d);
           circle(imageCopy_, uv, 5, Scalar(0, 255, 0), -1);
 
           // Add center to list
@@ -347,7 +407,7 @@ class QRDetect
           for (int i = 0; i < centers_cloud->size(); i++) {
             cv::Point3f pt_circle1(centers_cloud->at(i).x, centers_cloud->at(i).y,centers_cloud->at(i).z);
             cv::Point2f uv_circle1;
-            uv_circle1 = projectPointDist(pt_circle1, cameraMatrix_, distCoeffs_);
+            uv_circle1 = projectPointDist(pt_circle1);
             circle(imageCopy_, uv_circle1, 2, Scalar(255, 0, 255), -1);
           }
         }

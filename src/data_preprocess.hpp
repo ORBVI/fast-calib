@@ -19,7 +19,9 @@ which is included as part of this source code package.
 #include <rosbag/view.h>
 #include <sensor_msgs/PointCloud2.h>
 #include <sensor_msgs/point_cloud2_iterator.h>
+#include <exception>
 #include <fstream>
+#include <memory>
 #include "common_lib.h"
 
 using namespace std;
@@ -69,7 +71,7 @@ public:
         rosbag::Bag bag;
         try {
             bag.open(bag_path, rosbag::bagmode::Read);
-        } catch (rosbag::BagException &e) {
+        } catch (const std::exception &e) {
             ROS_ERROR_STREAM("LOADING BAG FAILED: " << e.what());
             return;
         }

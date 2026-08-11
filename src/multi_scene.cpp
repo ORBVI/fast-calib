@@ -169,11 +169,28 @@ int main(int argc, char** argv)
     for (size_t k = blocks.size() - 3; k < blocks.size(); ++k) 
     {
         const auto& b = blocks[k];
-        // 依次拼入，保持顺序一致
+        pcl::PointCloud<pcl::PointXYZ>::Ptr lidar_block(new pcl::PointCloud<pcl::PointXYZ>);
+        pcl::PointCloud<pcl::PointXYZ>::Ptr qr_block(new pcl::PointCloud<pcl::PointXYZ>);
+        for (int i = 0; i < 4; ++i)
+        {
+            lidar_block->push_back(pcl::PointXYZ(b.lidar_pts[i](0), b.lidar_pts[i](1), b.lidar_pts[i](2)));
+            qr_block->push_back(pcl::PointXYZ(b.qr_pts[i](0), b.qr_pts[i](1), b.qr_pts[i](2)));
+        }
+
+        pcl::PointCloud<pcl::PointXYZ>::Ptr ordered_lidar_block(new pcl::PointCloud<pcl::PointXYZ>);
+        Eigen::Matrix4f block_transform;
+        if (!chooseBestLidarCenterOrder(lidar_block, qr_block, ordered_lidar_block, block_transform))
+        {
+            ROS_ERROR("Failed to choose center correspondence for block %zu.", k);
+            return 1;
+        }
+
         for (int i = 0; i < 4; ++i) 
         {
-            L.push_back(b.lidar_pts[i]);
-            C.push_back(b.qr_pts[i]);
+            const auto& lp = ordered_lidar_block->points[i];
+            const auto& cp = qr_block->points[i];
+            L.emplace_back(lp.x, lp.y, lp.z);
+            C.emplace_back(cp.x, cp.y, cp.z);
         }
     }
     if (L.size() != 12 || C.size() != 12) {

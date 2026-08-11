@@ -63,13 +63,17 @@ int main(int argc, char **argv)
     sortPatternCenters(qr_center_cloud, qr_centers, "camera");
     sortPatternCenters(lidar_center_cloud, lidar_centers, "lidar");
 
-    // 保存中间结果：排序后的 LiDAR 圆心和 QR 圆心
-    saveTargetHoleCenters(lidar_centers, qr_centers, params);
-
-    // 计算外参
     Eigen::Matrix4f transformation;
-    pcl::registration::TransformationEstimationSVD<pcl::PointXYZ, pcl::PointXYZ> svd;
-    svd.estimateRigidTransformation(*lidar_centers, *qr_centers, transformation);
+    PointCloud<PointXYZ>::Ptr ordered_lidar_centers(new PointCloud<PointXYZ>);
+    if (!chooseBestLidarCenterOrder(lidar_centers, qr_centers, ordered_lidar_centers, transformation))
+    {
+        ROS_ERROR("[Main] Failed to choose a valid LiDAR/QR center correspondence.");
+        return 1;
+    }
+    lidar_centers = ordered_lidar_centers;
+
+    // 保存中间结果：排序并修正对应关系后的 LiDAR 圆心和 QR 圆心
+    saveTargetHoleCenters(lidar_centers, qr_centers, params);
 
     // 将 LiDAR 点云转换到 QR 码坐标系
     pcl::PointCloud<pcl::PointXYZ>::Ptr aligned_lidar_centers(new pcl::PointCloud<pcl::PointXYZ>);
@@ -87,7 +91,7 @@ int main(int argc, char **argv)
     std::cout << BOLDCYAN << std::fixed << std::setprecision(6) << transformation << RESET << std::endl;
 
     pcl::PointCloud<pcl::PointXYZRGB>::Ptr colored_cloud(new pcl::PointCloud<pcl::PointXYZRGB>);
-    projectPointCloudToImage(cloud_input, transformation, qrDetectPtr->cameraMatrix_, qrDetectPtr->distCoeffs_, img_input, colored_cloud);
+    projectPointCloudToImage(cloud_input, transformation, qrDetectPtr->ts_, img_input, colored_cloud);
 
     saveCalibrationResults(params, transformation, colored_cloud, qrDetectPtr->imageCopy_);
 
